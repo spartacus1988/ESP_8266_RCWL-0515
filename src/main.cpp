@@ -10,35 +10,38 @@ namespace {
 // Hardware / user settings (Wemos D1 mini / NodeMCU, ESP8266)
 // -----------------------------------------------------------------------------
 
-// Sensor input: D0 = GPIO16. This is the only ESP8266 GPIO with an internal
-// pull-down (INPUT_PULLDOWN_16), so an unconnected sensor input reads LOW
-// (no false motion) and no external resistor is needed for an active HIGH
-// sensor. GPIO16 has no interrupts, but the firmware only polls it every 200 ms.
-constexpr uint8_t kSensorPin = 16;
+// Defaults below are used on first boot (or after "reset settings") and can be
+// changed at runtime in the web page's engineering mode; they are stored in
+// EEPROM and applied after a reboot.
+
+// Sensor input default: D0 = GPIO16. This is the only ESP8266 GPIO with an
+// internal pull-down (INPUT_PULLDOWN_16), so an unconnected sensor input reads
+// LOW (no false motion) and no external resistor is needed for an active HIGH
+// sensor. GPIO16 has no interrupts, but the firmware only polls it periodically.
+constexpr uint8_t kDefaultSensorPin = 16;
 
 // RCWL-0516/RCWL-0515 modules normally output HIGH while motion is detected.
-// If your module outputs LOW on detection, change this to LOW and preferably
-// move the sensor to a regular pin with INPUT_PULLUP (e.g. D5 = GPIO14):
-// GPIO16 has no internal pull-up.
-constexpr uint8_t kSensorActiveLevel = HIGH;
+// If your module outputs LOW on detection, set the sensor active level to LOW
+// and preferably move the sensor to a regular pin with INPUT_PULLUP (e.g.
+// D5 = GPIO14): GPIO16 has no internal pull-up.
+constexpr bool kDefaultSensorActiveHigh = true;
 
 // Outputs are wired and controlled the same way as in spartacus1988/esp8266-light:
-//   - relay module on D1 = GPIO5, active HIGH by default (kRelayActiveHigh)
-//   - built-in blue LED on D4 = GPIO2, active LOW (kLedActiveLow)
+//   - relay module on D1 = GPIO5, active HIGH by default
+//   - built-in blue LED on D4 = GPIO2, active LOW
 // Both outputs always switch together: relay is the lamp, LED is its indicator.
-constexpr uint8_t kRelayPin = 5;       // D1 -> relay module IN
-constexpr bool kRelayActiveHigh = true; // false if your relay module is active LOW
-constexpr uint8_t kLedPin = 2;         // D4 -> built-in LED
-constexpr bool kLedActiveLow = true;   // D1 mini / NodeMCU LED lights on LOW
+constexpr uint8_t kDefaultRelayPin = 5;       // D1 -> relay module IN
+constexpr bool kDefaultRelayActiveHigh = true; // false if your relay module is active LOW
+constexpr uint8_t kDefaultLedPin = 2;         // D4 -> built-in LED
+constexpr bool kDefaultLedActiveLow = true;   // D1 mini / NodeMCU LED lights on LOW
 
 // The light turns on with motion and turns off after 5 minutes without motion.
-// Every new motion signal restarts the 5-minute hold time.
-constexpr uint32_t kLightHoldMs = 5UL * 60UL * 1000UL;
-constexpr uint32_t kLightHoldSeconds = kLightHoldMs / 1000UL;
+// Every new motion signal restarts the hold time.
+constexpr uint32_t kDefaultLightHoldMs = 5UL * 60UL * 1000UL;
 
-constexpr uint32_t kSampleIntervalMs = 200;
-constexpr uint32_t kSerialHeartbeatMs = 1000;
-constexpr uint32_t kSerialBaud = 115200;
+constexpr uint32_t kDefaultSampleIntervalMs = 200;
+constexpr uint32_t kDefaultSerialHeartbeatMs = 1000;
+constexpr uint32_t kDefaultSerialBaud = 115200;
 
 // Default AP credentials. They are used on first boot; after that the SSID and
 // password can be changed from the web page (or POST /api/wifi) and are stored
@@ -46,18 +49,15 @@ constexpr uint32_t kSerialBaud = 115200;
 // WPA2 requires a password of 8..63 characters.
 constexpr char kDefaultApSsid[] = "RCWL-0515-ESP8266";
 constexpr char kDefaultApPassword[] = "presence123";
-constexpr uint8_t kApChannel = 1;
-constexpr uint8_t kApMaxClients = 4;
+constexpr uint8_t kDefaultApChannel = 1;
+constexpr uint8_t kDefaultApMaxClients = 4;
 
 // ESP8266 output power is set in dBm (0 ... 20.5). 8.5 dBm is plenty for a
 // room and lowers peak current, which helps boards with a weak 3.3 V regulator.
-constexpr float kApTxPowerDbm = 8.5f;
-constexpr uint32_t kApStatusIntervalMs = 5000;
+constexpr float kDefaultApTxPowerDbm = 8.5f;
+constexpr uint32_t kDefaultApStatusIntervalMs = 5000;
 
-constexpr uint8_t kApIp0 = 192;
-constexpr uint8_t kApIp1 = 168;
-constexpr uint8_t kApIp2 = 4;
-constexpr uint8_t kApIp3 = 1;
+constexpr uint8_t kDefaultApIp[4] = {192, 168, 4, 1};
 
 // -----------------------------------------------------------------------------
 // State
@@ -86,10 +86,35 @@ bool g_autoMode = true;
 
 uint32_t g_lastHeartbeatMs = 0;
 uint32_t g_lastApStatusMs = 0;
-float g_txPowerDbm = kApTxPowerDbm;
+float g_txPowerDbm = kDefaultApTxPowerDbm;
 
 bool g_restartPending = false;
 uint32_t g_restartAtMs = 0;
+
+// Runtime settings (defaults above, or loaded from EEPROM engineering config).
+uint8_t g_sensorPin = kDefaultSensorPin;
+bool g_sensorActiveHigh = kDefaultSensorActiveHigh;
+uint8_t g_relayPin = kDefaultRelayPin;
+bool g_relayActiveHigh = kDefaultRelayActiveHigh;
+uint8_t g_ledPin = kDefaultLedPin;
+bool g_ledActiveLow = kDefaultLedActiveLow;
+uint32_t g_lightHoldMs = kDefaultLightHoldMs;
+uint32_t g_sampleIntervalMs = kDefaultSampleIntervalMs;
+uint32_t g_serialHeartbeatMs = kDefaultSerialHeartbeatMs;
+uint32_t g_serialBaud = kDefaultSerialBaud;
+uint8_t g_apChannel = kDefaultApChannel;
+uint8_t g_apMaxClients = kDefaultApMaxClients;
+float g_apTxPowerDbm = kDefaultApTxPowerDbm;
+uint32_t g_apStatusIntervalMs = kDefaultApStatusIntervalMs;
+uint8_t g_apIp[4] = {kDefaultApIp[0], kDefaultApIp[1], kDefaultApIp[2], kDefaultApIp[3]};
+
+uint32_t lightHoldSeconds() {
+  return g_lightHoldMs / 1000UL;
+}
+
+uint8_t sensorActiveLevel() {
+  return g_sensorActiveHigh ? static_cast<uint8_t>(HIGH) : static_cast<uint8_t>(LOW);
+}
 
 // Active AP credentials (defaults or values loaded from EEPROM / saved via web).
 char g_apSsid[33] = "";
@@ -106,12 +131,34 @@ struct RtcBootData {
   uint32_t bootCount;
 };
 
-// Wi-Fi settings persisted in EEPROM.
+// Wi-Fi settings persisted in EEPROM (offset 0).
 constexpr uint32_t kWifiConfigMagic = 0x57494649UL;  // "WIFI"
 struct WifiConfig {
   uint32_t magic;
   char ssid[33];
   char password[64];
+};
+
+// Engineering settings persisted in EEPROM (after the Wi-Fi config).
+constexpr uint32_t kEngConfigMagic = 0x454E4731UL;  // "ENG1"
+constexpr int kEngConfigOffset = 128;
+struct EngineeringConfig {
+  uint32_t magic;
+  uint32_t lightHoldMs;
+  uint32_t sampleIntervalMs;
+  uint32_t serialHeartbeatMs;
+  uint32_t serialBaud;
+  uint32_t apStatusIntervalMs;
+  float apTxPowerDbm;
+  uint8_t sensorPin;
+  uint8_t sensorActiveHigh;
+  uint8_t relayPin;
+  uint8_t relayActiveHigh;
+  uint8_t ledPin;
+  uint8_t ledActiveLow;
+  uint8_t apChannel;
+  uint8_t apMaxClients;
+  uint8_t apIp[4];
 };
 
 // -----------------------------------------------------------------------------
@@ -126,10 +173,10 @@ constexpr uint8_t levelFor(bool on, bool activeHigh) {
 }
 
 void writeOutputs(bool on) {
-  // Relay: kRelayActiveHigh tells whether HIGH switches it on.
-  digitalWrite(kRelayPin, levelFor(on, kRelayActiveHigh));
-  // LED: kLedActiveLow means it lights on LOW, so "active high" is !kLedActiveLow.
-  digitalWrite(kLedPin, levelFor(on, !kLedActiveLow));
+  // Relay: g_relayActiveHigh tells whether HIGH switches it on.
+  digitalWrite(g_relayPin, levelFor(on, g_relayActiveHigh));
+  // LED: g_ledActiveLow means it lights on LOW, so "active high" is !g_ledActiveLow.
+  digitalWrite(g_ledPin, levelFor(on, !g_ledActiveLow));
 }
 
 // -----------------------------------------------------------------------------
@@ -393,7 +440,8 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     color: var(--muted);
     font-size: 13px;
   }
-  .field input {
+  .field input,
+  .field select {
     width: 100%;
     padding: 12px 14px;
     border: 1px solid var(--border);
@@ -404,7 +452,33 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     font-size: 16px;
     outline: none;
   }
-  .field input:focus { border-color: #4aa3ff; }
+  .field input:focus,
+  .field select:focus { border-color: #4aa3ff; }
+  .field-hint {
+    display: block;
+    margin-top: 5px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .eng-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 14px;
+  }
+  .eng-note {
+    margin: 0 0 12px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .eng-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .eng-actions .btn { flex: 1 1 160px; }
+  body:not(.engineering) .eng-only { display: none !important; }
   .pass-wrap { position: relative; }
   .pass-wrap input { padding-right: 52px; }
   .eye-btn {
@@ -489,6 +563,7 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   @media (max-width: 420px) {
     .card { padding: 22px 18px; border-radius: 20px; }
     .grid { grid-template-columns: 1fr; }
+    .eng-grid { grid-template-columns: 1fr; }
     .dot { width: 46px; height: 46px; }
     .lamp-panel { gap: 16px; padding: 16px; }
     .lamp-dot { width: 84px; height: 84px; }
@@ -528,6 +603,17 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     </div>
   </div>
   <div id="mode-line" class="mode-line">Режим: —</div>
+  <div class="mode-row">
+    <span class="mode-title">Отображение</span>
+    <div class="mode-toggle">
+      <span id="view-simple-label" class="active">ПРОСТОЙ</span>
+      <label class="switch" title="Переключить простой / инженерный режим страницы">
+        <input id="view-toggle" type="checkbox" aria-label="Инженерный режим страницы">
+        <span class="slider"></span>
+      </label>
+      <span id="view-eng-label">ИНЖЕНЕРНЫЙ</span>
+    </div>
+  </div>
   <div class="grid">
     <div class="metric">
       <div class="label">Выход датчика (D0 / GPIO16)</div>
@@ -554,7 +640,7 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       <div class="value">каждые 200 мс</div>
     </div>
   </div>
-  <div class="wifi-panel">
+  <div class="wifi-panel eng-only">
     <div class="wifi-title">Точка доступа Wi-Fi</div>
     <label class="field">
       <span>Название сети (SSID)</span>
@@ -574,6 +660,133 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     </label>
     <button id="wifi-save" class="btn" type="button" style="width:100%">СОХРАНИТЬ И ПЕРЕЗАПУСТИТЬ WI-FI</button>
     <div id="wifi-msg" class="wifi-msg"></div>
+  </div>
+  <div class="wifi-panel eng-only">
+    <div class="wifi-title">Инженерные настройки</div>
+    <p class="eng-note">Настройки сохраняются в EEPROM и вступают в силу после перезагрузки платы. Кнопка «Сохранить» сохраняет значения и сразу перезагружает плату.</p>
+    <div class="eng-grid">
+      <label class="field">
+        <span>Датчик: пин</span>
+        <select id="eng-sensor-pin">
+          <option value="16">GPIO16 (D0)</option>
+          <option value="5">GPIO5 (D1)</option>
+          <option value="4">GPIO4 (D2)</option>
+          <option value="0">GPIO0 (D3)</option>
+          <option value="2">GPIO2 (D4)</option>
+          <option value="14">GPIO14 (D5)</option>
+          <option value="12">GPIO12 (D6)</option>
+          <option value="13">GPIO13 (D7)</option>
+          <option value="15">GPIO15 (D8)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Датчик: активный уровень</span>
+        <select id="eng-sensor-active">
+          <option value="high">HIGH (1) — движение</option>
+          <option value="low">LOW (0) — движение</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Реле: пин</span>
+        <select id="eng-relay-pin">
+          <option value="16">GPIO16 (D0)</option>
+          <option value="5">GPIO5 (D1)</option>
+          <option value="4">GPIO4 (D2)</option>
+          <option value="0">GPIO0 (D3)</option>
+          <option value="2">GPIO2 (D4)</option>
+          <option value="14">GPIO14 (D5)</option>
+          <option value="12">GPIO12 (D6)</option>
+          <option value="13">GPIO13 (D7)</option>
+          <option value="15">GPIO15 (D8)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Реле: активный уровень</span>
+        <select id="eng-relay-active">
+          <option value="high">HIGH — включается HIGH</option>
+          <option value="low">LOW — включается LOW</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Светодиод: пин</span>
+        <select id="eng-led-pin">
+          <option value="16">GPIO16 (D0)</option>
+          <option value="5">GPIO5 (D1)</option>
+          <option value="4">GPIO4 (D2)</option>
+          <option value="0">GPIO0 (D3)</option>
+          <option value="2">GPIO2 (D4)</option>
+          <option value="14">GPIO14 (D5)</option>
+          <option value="12">GPIO12 (D6)</option>
+          <option value="13">GPIO13 (D7)</option>
+          <option value="15">GPIO15 (D8)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Светодиод: активный уровень</span>
+        <select id="eng-led-active">
+          <option value="low">LOW — светится при LOW</option>
+          <option value="high">HIGH — светится при HIGH</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Удержание света, мс</span>
+        <input id="eng-hold-ms" type="number" min="1000" max="86400000" step="1000" inputmode="numeric">
+        <span class="field-hint">1000..86400000; по умолчанию 300000 = 5 минут</span>
+      </label>
+      <label class="field">
+        <span>Период опроса датчика, мс</span>
+        <input id="eng-sample-ms" type="number" min="20" max="600000" step="10" inputmode="numeric">
+        <span class="field-hint">20..600000; по умолчанию 200</span>
+      </label>
+      <label class="field">
+        <span>Период heartbeat в Serial, мс</span>
+        <input id="eng-heartbeat-ms" type="number" min="100" max="3600000" step="100" inputmode="numeric">
+        <span class="field-hint">100..3600000; по умолчанию 1000</span>
+      </label>
+      <label class="field">
+        <span>Скорость Serial (baud)</span>
+        <select id="eng-serial-baud">
+          <option value="9600">9600</option>
+          <option value="19200">19200</option>
+          <option value="38400">38400</option>
+          <option value="57600">57600</option>
+          <option value="115200">115200</option>
+          <option value="230400">230400</option>
+          <option value="460800">460800</option>
+          <option value="921600">921600</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Канал точки доступа</span>
+        <input id="eng-ap-channel" type="number" min="1" max="13" step="1" inputmode="numeric">
+        <span class="field-hint">1..13; по умолчанию 1</span>
+      </label>
+      <label class="field">
+        <span>Максимум клиентов AP</span>
+        <input id="eng-ap-max-clients" type="number" min="1" max="4" step="1" inputmode="numeric">
+        <span class="field-hint">1..4; по умолчанию 4</span>
+      </label>
+      <label class="field">
+        <span>Мощность передатчика Wi-Fi, dBm</span>
+        <input id="eng-ap-tx-power" type="number" min="0" max="20.5" step="0.5" inputmode="decimal">
+        <span class="field-hint">0..20.5; по умолчанию 8.5</span>
+      </label>
+      <label class="field">
+        <span>Период статуса AP в Serial, мс</span>
+        <input id="eng-ap-status-ms" type="number" min="500" max="3600000" step="500" inputmode="numeric">
+        <span class="field-hint">500..3600000; по умолчанию 5000</span>
+      </label>
+      <label class="field">
+        <span>IP точки доступа</span>
+        <input id="eng-ap-ip" type="text" maxlength="15" inputmode="decimal" autocomplete="off" spellcheck="false">
+        <span class="field-hint">IPv4, например 192.168.4.1</span>
+      </label>
+    </div>
+    <div class="eng-actions">
+      <button id="eng-save" class="btn" type="button">СОХРАНИТЬ И ПЕРЕЗАГРУЗИТЬ</button>
+      <button id="eng-reset" class="btn warn" type="button">СБРОСИТЬ НАСТРОЙКИ</button>
+    </div>
+    <div id="eng-msg" class="wifi-msg"></div>
   </div>
   <div class="footer">
     <span id="conn-dot" class="conn-dot"></span>
@@ -604,11 +817,32 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     modeAutoLabel: document.getElementById('mode-auto-label'),
     btnOn: document.getElementById('btn-on'),
     btnOff: document.getElementById('btn-off'),
+    viewToggle: document.getElementById('view-toggle'),
+    viewSimpleLabel: document.getElementById('view-simple-label'),
+    viewEngLabel: document.getElementById('view-eng-label'),
     ssidInput: document.getElementById('ssid-input'),
     passInput: document.getElementById('pass-input'),
     eyeBtn: document.getElementById('eye-btn'),
     wifiSave: document.getElementById('wifi-save'),
     wifiMsg: document.getElementById('wifi-msg'),
+    engSensorPin: document.getElementById('eng-sensor-pin'),
+    engSensorActive: document.getElementById('eng-sensor-active'),
+    engRelayPin: document.getElementById('eng-relay-pin'),
+    engRelayActive: document.getElementById('eng-relay-active'),
+    engLedPin: document.getElementById('eng-led-pin'),
+    engLedActive: document.getElementById('eng-led-active'),
+    engHoldMs: document.getElementById('eng-hold-ms'),
+    engSampleMs: document.getElementById('eng-sample-ms'),
+    engHeartbeatMs: document.getElementById('eng-heartbeat-ms'),
+    engSerialBaud: document.getElementById('eng-serial-baud'),
+    engApChannel: document.getElementById('eng-ap-channel'),
+    engApMaxClients: document.getElementById('eng-ap-max-clients'),
+    engApTxPower: document.getElementById('eng-ap-tx-power'),
+    engApStatusMs: document.getElementById('eng-ap-status-ms'),
+    engApIp: document.getElementById('eng-ap-ip'),
+    engSave: document.getElementById('eng-save'),
+    engReset: document.getElementById('eng-reset'),
+    engMsg: document.getElementById('eng-msg'),
     connDot: document.getElementById('conn-dot'),
     connText: document.getElementById('conn-text')
   };
@@ -671,6 +905,7 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     const manual = state.mode === 'manual';
     const lightElapsed = lightOn ? (Number(state.light_elapsed_ms) || 0) : 0;
     const holdRemaining = lightOn ? (Number(state.hold_remaining_ms) || 0) : 0;
+    const holdTimeout = Number(state.hold_timeout_ms) || 300000;
 
     document.body.classList.add('has-data');
     document.body.classList.toggle('active', active);
@@ -694,7 +929,7 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     ui.modeAutoLabel.classList.toggle('active', !manual);
     ui.modeLine.innerHTML = manual
       ? 'Режим: <b>РУЧНОЙ</b> — свет задаётся кнопками, датчик только отображается'
-      : 'Режим: <b>АВТО</b> — светом управляет датчик движения, удержание 5 минут';
+      : 'Режим: <b>АВТО</b> — светом управляет датчик движения, удержание ' + formatDuration(holdTimeout);
 
     ui.lampStatus.textContent = lightOn ? 'СВЕТ ВКЛЮЧЁН' : 'СВЕТ ВЫКЛЮЧЕН';
     ui.lampTimer.textContent = 'С момента включения: ' + formatDuration(lightElapsed);
@@ -832,6 +1067,132 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     }
   });
 
+  function setSelectValue(select, value) {
+    const str = String(value);
+    let found = false;
+    for (let i = 0; i < select.options.length; i++) {
+      if (select.options[i].value === str) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      const option = document.createElement('option');
+      option.value = str;
+      option.textContent = str;
+      select.appendChild(option);
+    }
+    select.value = str;
+  }
+
+  function applySettings(s) {
+    setSelectValue(ui.engSensorPin, s.sensor_pin);
+    ui.engSensorActive.value = s.sensor_active_high ? 'high' : 'low';
+    setSelectValue(ui.engRelayPin, s.relay_pin);
+    ui.engRelayActive.value = s.relay_active_high ? 'high' : 'low';
+    setSelectValue(ui.engLedPin, s.led_pin);
+    ui.engLedActive.value = s.led_active_low ? 'low' : 'high';
+    ui.engHoldMs.value = s.light_hold_ms;
+    ui.engSampleMs.value = s.sample_interval_ms;
+    ui.engHeartbeatMs.value = s.serial_heartbeat_ms;
+    setSelectValue(ui.engSerialBaud, s.serial_baud);
+    ui.engApChannel.value = s.ap_channel;
+    ui.engApMaxClients.value = s.ap_max_clients;
+    ui.engApTxPower.value = s.ap_tx_power_dbm;
+    ui.engApStatusMs.value = s.ap_status_interval_ms;
+    ui.engApIp.value = s.ap_ip || '';
+  }
+
+  async function loadSettings() {
+    try {
+      const response = await fetch('/api/settings', { cache: 'no-store' });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!data.ok) return;
+      applySettings(data);
+    } catch (error) {
+    }
+  }
+
+  async function submitSettings(reset) {
+    ui.engMsg.className = 'wifi-msg';
+    ui.engMsg.textContent = '';
+    ui.engSave.disabled = true;
+    ui.engReset.disabled = true;
+    let body;
+    if (reset) {
+      body = new URLSearchParams({ reset: '1' });
+    } else {
+      body = new URLSearchParams({
+        sensor_pin: ui.engSensorPin.value,
+        sensor_active_high: ui.engSensorActive.value === 'high' ? '1' : '0',
+        relay_pin: ui.engRelayPin.value,
+        relay_active_high: ui.engRelayActive.value === 'high' ? '1' : '0',
+        led_pin: ui.engLedPin.value,
+        led_active_low: ui.engLedActive.value === 'low' ? '1' : '0',
+        light_hold_ms: ui.engHoldMs.value,
+        sample_interval_ms: ui.engSampleMs.value,
+        serial_heartbeat_ms: ui.engHeartbeatMs.value,
+        serial_baud: ui.engSerialBaud.value,
+        ap_channel: ui.engApChannel.value,
+        ap_max_clients: ui.engApMaxClients.value,
+        ap_tx_power_dbm: ui.engApTxPower.value,
+        ap_status_interval_ms: ui.engApStatusMs.value,
+        ap_ip: ui.engApIp.value
+      });
+    }
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || ('HTTP ' + response.status));
+      applySettings(data);
+      ui.engMsg.className = 'wifi-msg ok';
+      ui.engMsg.textContent = reset
+        ? 'Настройки сброшены к значениям по умолчанию. Плата перезагружается…'
+        : 'Сохранено. Плата перезагружается, новые параметры применятся после загрузки…';
+    } catch (error) {
+      ui.engMsg.className = 'wifi-msg err';
+      ui.engMsg.textContent = 'Ошибка: ' + (error.message || error);
+    } finally {
+      ui.engSave.disabled = false;
+      ui.engReset.disabled = false;
+    }
+  }
+
+  ui.engSave.addEventListener('click', () => submitSettings(false));
+  ui.engReset.addEventListener('click', () => {
+    if (window.confirm('Сбросить инженерные настройки к значениям по умолчанию и перезагрузить плату?')) {
+      submitSettings(true);
+    }
+  });
+
+  function applyViewMode(engineering, persist) {
+    document.body.classList.toggle('engineering', engineering);
+    ui.viewToggle.checked = engineering;
+    ui.viewSimpleLabel.classList.toggle('active', !engineering);
+    ui.viewEngLabel.classList.toggle('active', engineering);
+    if (persist) {
+      try {
+        localStorage.setItem('rcwl_view_mode', engineering ? 'eng' : 'simple');
+      } catch (error) {
+      }
+    }
+    if (engineering) loadSettings();
+  }
+
+  ui.viewToggle.addEventListener('change', () => applyViewMode(ui.viewToggle.checked, true));
+
+  let initialEngineering = false;
+  try {
+    initialEngineering = localStorage.getItem('rcwl_view_mode') === 'eng';
+  } catch (error) {
+  }
+  applyViewMode(initialEngineering, false);
+
   loadWifi();
   poll();
   setInterval(poll, 200);
@@ -896,7 +1257,7 @@ void logState(const char* tag, uint32_t nowMs) {
            "%s: %s | GPIO%u=%s | uptime=%lu.%03lus",
            tag,
            g_sensor.presence ? "MOTION DETECTED" : "NO MOTION",
-           static_cast<unsigned>(kSensorPin),
+           static_cast<unsigned>(g_sensorPin),
            g_sensor.rawLevel == HIGH ? "HIGH" : "LOW",
            static_cast<unsigned long>(nowMs / 1000UL),
            static_cast<unsigned long>(nowMs % 1000UL));
@@ -908,7 +1269,7 @@ void logStatus(uint32_t nowMs) {
   uint32_t holdLeftMs = 0;
   if (g_light.on && g_autoMode) {
     const uint32_t sinceMotionMs = nowMs - g_light.lastMotionMs;
-    holdLeftMs = sinceMotionMs < kLightHoldMs ? (kLightHoldMs - sinceMotionMs) : 0;
+    holdLeftMs = sinceMotionMs < g_lightHoldMs ? (g_lightHoldMs - sinceMotionMs) : 0;
   }
 
   char line[224];
@@ -916,7 +1277,7 @@ void logStatus(uint32_t nowMs) {
            "STATUS: %s | GPIO%u=%s | light=%s | relay=%s | led=%s | mode=%s | "
            "on_for=%lu.%03lus | off_in=%lu.%03lus | uptime=%lu.%03lus",
            g_sensor.presence ? "MOTION DETECTED" : "NO MOTION",
-           static_cast<unsigned>(kSensorPin),
+           static_cast<unsigned>(g_sensorPin),
            g_sensor.rawLevel == HIGH ? "HIGH" : "LOW",
            g_light.on ? "ON" : "OFF",
            g_light.on ? "ON" : "OFF",
@@ -958,7 +1319,7 @@ void switchLightOff() {
 
 // Called after every sensor sample while in auto mode. While the sensor output
 // is active the hold timer is restarted, so the light turns off only after
-// kLightHoldMs of no motion. The "since light on" timer starts on the
+// g_lightHoldMs of no motion. The "since light on" timer starts on the
 // off -> on transition and is cleared when the light turns off.
 void updateAutoLight(uint32_t nowMs, bool motionStarted) {
   if (!g_autoMode) {
@@ -972,21 +1333,21 @@ void updateAutoLight(uint32_t nowMs, bool motionStarted) {
       char line[128];
       snprintf(line, sizeof(line),
                "LIGHT ON: motion detected, hold timer %lu s",
-               static_cast<unsigned long>(kLightHoldSeconds));
+               static_cast<unsigned long>(lightHoldSeconds()));
       logLine(nowMs, line);
     } else if (motionStarted) {
       char line[128];
       snprintf(line, sizeof(line),
                "HOLD RESET: new motion, off in %lu s",
-               static_cast<unsigned long>(kLightHoldSeconds));
+               static_cast<unsigned long>(lightHoldSeconds()));
       logLine(nowMs, line);
     }
-  } else if (g_light.on && (nowMs - g_light.lastMotionMs >= kLightHoldMs)) {
+  } else if (g_light.on && (nowMs - g_light.lastMotionMs >= g_lightHoldMs)) {
     switchLightOff();
     char line[128];
     snprintf(line, sizeof(line),
              "LIGHT OFF: %lu s without motion, timer reset",
-             static_cast<unsigned long>(kLightHoldSeconds));
+             static_cast<unsigned long>(lightHoldSeconds()));
     logLine(nowMs, line);
   }
 }
@@ -1008,7 +1369,7 @@ void setManualLight(bool on, uint32_t nowMs) {
     char line[128];
     snprintf(line, sizeof(line),
              "LIGHT ON: manual control (relay GPIO%u + LED GPIO%u)",
-             static_cast<unsigned>(kRelayPin), static_cast<unsigned>(kLedPin));
+             static_cast<unsigned>(g_relayPin), static_cast<unsigned>(g_ledPin));
     logLine(nowMs, line);
   } else {
     switchLightOff();
@@ -1036,13 +1397,13 @@ void setAutoMode(bool enabled, uint32_t nowMs) {
       char line[128];
       snprintf(line, sizeof(line),
                "LIGHT ON: motion detected, hold timer %lu s",
-               static_cast<unsigned long>(kLightHoldSeconds));
+               static_cast<unsigned long>(lightHoldSeconds()));
       logLine(nowMs, line);
     } else {
       char line[128];
       snprintf(line, sizeof(line),
                "HOLD RESET: new motion, off in %lu s",
-               static_cast<unsigned long>(kLightHoldSeconds));
+               static_cast<unsigned long>(lightHoldSeconds()));
       logLine(nowMs, line);
     }
   } else if (g_light.on) {
@@ -1056,18 +1417,18 @@ void setAutoMode(bool enabled, uint32_t nowMs) {
 // -----------------------------------------------------------------------------
 
 void initializeSensor(uint32_t nowMs) {
-  g_sensor.rawLevel = static_cast<uint8_t>(digitalRead(kSensorPin));
-  g_sensor.presence = (g_sensor.rawLevel == kSensorActiveLevel);
+  g_sensor.rawLevel = static_cast<uint8_t>(digitalRead(g_sensorPin));
+  g_sensor.presence = (g_sensor.rawLevel == sensorActiveLevel());
   g_sensor.lastSampleMs = nowMs;
   g_sensor.lastChangeMs = nowMs;
   logState("INITIAL", nowMs);
 }
 
 void sampleSensor(uint32_t nowMs) {
-  g_sensor.rawLevel = static_cast<uint8_t>(digitalRead(kSensorPin));
+  g_sensor.rawLevel = static_cast<uint8_t>(digitalRead(g_sensorPin));
   g_sensor.lastSampleMs = nowMs;
 
-  const bool presence = (g_sensor.rawLevel == kSensorActiveLevel);
+  const bool presence = (g_sensor.rawLevel == sensorActiveLevel());
   bool motionStarted = false;
   if (presence != g_sensor.presence) {
     g_sensor.presence = presence;
@@ -1089,7 +1450,7 @@ void initializeLight(uint32_t nowMs) {
     char line[128];
     snprintf(line, sizeof(line),
              "LIGHT ON: sensor active at startup, hold timer %lu s",
-             static_cast<unsigned long>(kLightHoldSeconds));
+             static_cast<unsigned long>(lightHoldSeconds()));
     logLine(nowMs, line);
   } else {
     writeOutputs(false);
@@ -1162,15 +1523,194 @@ bool saveWifiConfig(const String& ssid, const String& password) {
   return EEPROM.commit();
 }
 
+// -----------------------------------------------------------------------------
+// Engineering settings (EEPROM-backed, applied after reboot)
+// -----------------------------------------------------------------------------
+
+void setEngineeringDefaults(EngineeringConfig& cfg) {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = kEngConfigMagic;
+  cfg.lightHoldMs = kDefaultLightHoldMs;
+  cfg.sampleIntervalMs = kDefaultSampleIntervalMs;
+  cfg.serialHeartbeatMs = kDefaultSerialHeartbeatMs;
+  cfg.serialBaud = kDefaultSerialBaud;
+  cfg.apStatusIntervalMs = kDefaultApStatusIntervalMs;
+  cfg.apTxPowerDbm = kDefaultApTxPowerDbm;
+  cfg.sensorPin = kDefaultSensorPin;
+  cfg.sensorActiveHigh = kDefaultSensorActiveHigh ? 1 : 0;
+  cfg.relayPin = kDefaultRelayPin;
+  cfg.relayActiveHigh = kDefaultRelayActiveHigh ? 1 : 0;
+  cfg.ledPin = kDefaultLedPin;
+  cfg.ledActiveLow = kDefaultLedActiveLow ? 1 : 0;
+  cfg.apChannel = kDefaultApChannel;
+  cfg.apMaxClients = kDefaultApMaxClients;
+  for (int i = 0; i < 4; ++i) {
+    cfg.apIp[i] = kDefaultApIp[i];
+  }
+}
+
+bool isValidGpio(uint8_t pin) {
+  switch (pin) {
+    case 0:
+    case 2:
+    case 4:
+    case 5:
+    case 12:
+    case 13:
+    case 14:
+    case 15:
+    case 16:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool isValidSerialBaud(uint32_t baud) {
+  switch (baud) {
+    case 9600:
+    case 19200:
+    case 38400:
+    case 57600:
+    case 115200:
+    case 230400:
+    case 460800:
+    case 921600:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool isValidApIp(const uint8_t ip[4]) {
+  // Reject 0.x.x.x (unspecified), 127.x.x.x (loopback) and 224+ (multicast,
+  // broadcast and reserved). 169.254.x.x is allowed but not useful.
+  if (ip[0] == 0 || ip[0] == 127 || ip[0] >= 224) {
+    return false;
+  }
+  return true;
+}
+
+// Returns nullptr when the config is valid, otherwise a human-readable error.
+const char* validateEngineeringConfig(const EngineeringConfig& cfg) {
+  if (!isValidGpio(cfg.sensorPin)) {
+    return "Датчик: допустимы GPIO 0, 2, 4, 5, 12, 13, 14, 15, 16";
+  }
+  if (!isValidGpio(cfg.relayPin)) {
+    return "Реле: допустимы GPIO 0, 2, 4, 5, 12, 13, 14, 15, 16";
+  }
+  if (!isValidGpio(cfg.ledPin)) {
+    return "Светодиод: допустимы GPIO 0, 2, 4, 5, 12, 13, 14, 15, 16";
+  }
+  if (cfg.sensorPin == cfg.relayPin || cfg.sensorPin == cfg.ledPin ||
+      cfg.relayPin == cfg.ledPin) {
+    return "Пины датчика, реле и светодиода должны различаться";
+  }
+  if (cfg.sensorActiveHigh > 1 || cfg.relayActiveHigh > 1 || cfg.ledActiveLow > 1) {
+    return "Активные уровни должны быть 0 или 1";
+  }
+  if (cfg.lightHoldMs < 1000UL || cfg.lightHoldMs > 86400000UL) {
+    return "Время удержания света: от 1000 до 86400000 мс";
+  }
+  if (cfg.sampleIntervalMs < 20UL || cfg.sampleIntervalMs > 600000UL) {
+    return "Период опроса датчика: от 20 до 600000 мс";
+  }
+  if (cfg.serialHeartbeatMs < 100UL || cfg.serialHeartbeatMs > 3600000UL) {
+    return "Период heartbeat в Serial: от 100 до 3600000 мс";
+  }
+  if (!isValidSerialBaud(cfg.serialBaud)) {
+    return "Скорость Serial: 9600, 19200, 38400, 57600, 115200, 230400, 460800 или 921600";
+  }
+  if (cfg.apChannel < 1 || cfg.apChannel > 13) {
+    return "Канал точки доступа: от 1 до 13";
+  }
+  if (cfg.apMaxClients < 1 || cfg.apMaxClients > 4) {
+    return "Максимум клиентов AP: от 1 до 4";
+  }
+  if (!(cfg.apTxPowerDbm >= 0.0f && cfg.apTxPowerDbm <= 20.5f)) {
+    return "Мощность передатчика: от 0 до 20.5 dBm";
+  }
+  if (cfg.apStatusIntervalMs < 500UL || cfg.apStatusIntervalMs > 3600000UL) {
+    return "Период статуса AP: от 500 до 3600000 мс";
+  }
+  if (!isValidApIp(cfg.apIp)) {
+    return "IP точки доступа: корректный IPv4, не 0.x.x.x, не 127.x.x.x и не 224+";
+  }
+  return nullptr;
+}
+
+void applyEngineeringConfig(const EngineeringConfig& cfg) {
+  g_sensorPin = cfg.sensorPin;
+  g_sensorActiveHigh = cfg.sensorActiveHigh != 0;
+  g_relayPin = cfg.relayPin;
+  g_relayActiveHigh = cfg.relayActiveHigh != 0;
+  g_ledPin = cfg.ledPin;
+  g_ledActiveLow = cfg.ledActiveLow != 0;
+  g_lightHoldMs = cfg.lightHoldMs;
+  g_sampleIntervalMs = cfg.sampleIntervalMs;
+  g_serialHeartbeatMs = cfg.serialHeartbeatMs;
+  g_serialBaud = cfg.serialBaud;
+  g_apChannel = cfg.apChannel;
+  g_apMaxClients = cfg.apMaxClients;
+  g_apTxPowerDbm = cfg.apTxPowerDbm;
+  g_apStatusIntervalMs = cfg.apStatusIntervalMs;
+  for (int i = 0; i < 4; ++i) {
+    g_apIp[i] = cfg.apIp[i];
+  }
+}
+
+EngineeringConfig captureEngineeringConfig() {
+  EngineeringConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = kEngConfigMagic;
+  cfg.lightHoldMs = g_lightHoldMs;
+  cfg.sampleIntervalMs = g_sampleIntervalMs;
+  cfg.serialHeartbeatMs = g_serialHeartbeatMs;
+  cfg.serialBaud = g_serialBaud;
+  cfg.apStatusIntervalMs = g_apStatusIntervalMs;
+  cfg.apTxPowerDbm = g_apTxPowerDbm;
+  cfg.sensorPin = g_sensorPin;
+  cfg.sensorActiveHigh = g_sensorActiveHigh ? 1 : 0;
+  cfg.relayPin = g_relayPin;
+  cfg.relayActiveHigh = g_relayActiveHigh ? 1 : 0;
+  cfg.ledPin = g_ledPin;
+  cfg.ledActiveLow = g_ledActiveLow ? 1 : 0;
+  cfg.apChannel = g_apChannel;
+  cfg.apMaxClients = g_apMaxClients;
+  for (int i = 0; i < 4; ++i) {
+    cfg.apIp[i] = g_apIp[i];
+  }
+  return cfg;
+}
+
+bool saveEngineeringConfig(const EngineeringConfig& cfg) {
+  EEPROM.put(kEngConfigOffset, cfg);
+  return EEPROM.commit();
+}
+
+bool loadEngineeringConfig() {
+  EngineeringConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  EEPROM.get(kEngConfigOffset, cfg);
+  if (cfg.magic == kEngConfigMagic && validateEngineeringConfig(cfg) == nullptr) {
+    applyEngineeringConfig(cfg);
+    return true;
+  }
+
+  setEngineeringDefaults(cfg);
+  applyEngineeringConfig(cfg);
+  return false;
+}
+
 void configureAccessPoint(uint32_t nowMs) {
-  const IPAddress apIp(kApIp0, kApIp1, kApIp2, kApIp3);
+  const IPAddress apIp(g_apIp[0], g_apIp[1], g_apIp[2], g_apIp[3]);
   const IPAddress subnet(255, 255, 255, 0);
   if (!WiFi.softAPConfig(apIp, apIp, subnet)) {
     logLine(nowMs, "WARNING: failed to configure AP IP address");
   }
 
   char line[224];
-  if (!WiFi.softAP(g_apSsid, g_apPassword, kApChannel, 0, kApMaxClients)) {
+  if (!WiFi.softAP(g_apSsid, g_apPassword, g_apChannel, 0, g_apMaxClients)) {
     logLine(nowMs, "ERROR: failed to start Wi-Fi access point");
     return;
   }
@@ -1178,7 +1718,7 @@ void configureAccessPoint(uint32_t nowMs) {
   const IPAddress ip = WiFi.softAPIP();
   snprintf(line, sizeof(line),
            "Wi-Fi AP started: SSID=\"%s\", password=\"%s\", channel=%u",
-           g_apSsid, g_apPassword, static_cast<unsigned>(kApChannel));
+           g_apSsid, g_apPassword, static_cast<unsigned>(g_apChannel));
   logLine(nowMs, line);
 
   snprintf(line, sizeof(line), "Open in browser: http://%u.%u.%u.%u/ (AP MAC %s)",
@@ -1258,7 +1798,7 @@ void buildStateJson(char* json, size_t jsonSize, uint32_t nowMs) {
   uint32_t holdRemainingMs = 0;
   if (g_light.on && g_autoMode) {
     const uint32_t sinceMotionMs = nowMs - g_light.lastMotionMs;
-    holdRemainingMs = sinceMotionMs < kLightHoldMs ? (kLightHoldMs - sinceMotionMs) : 0;
+    holdRemainingMs = sinceMotionMs < g_lightHoldMs ? (g_lightHoldMs - sinceMotionMs) : 0;
   }
   const IPAddress ip = WiFi.softAPIP();
 
@@ -1271,7 +1811,7 @@ void buildStateJson(char* json, size_t jsonSize, uint32_t nowMs) {
            "\"ip\":\"%u.%u.%u.%u\"}",
            g_sensor.presence ? "true" : "false",
            static_cast<unsigned>(g_sensor.rawLevel),
-           static_cast<unsigned>(kSensorPin),
+           static_cast<unsigned>(g_sensorPin),
            static_cast<unsigned long>(nowMs - g_sensor.lastChangeMs),
            static_cast<unsigned long>(nowMs),
            g_light.on ? "true" : "false",
@@ -1279,9 +1819,9 @@ void buildStateJson(char* json, size_t jsonSize, uint32_t nowMs) {
            modeName(),
            static_cast<unsigned long>(lightElapsedMs),
            static_cast<unsigned long>(holdRemainingMs),
-           static_cast<unsigned long>(kLightHoldMs),
-           static_cast<unsigned>(kRelayPin),
-           static_cast<unsigned>(kLedPin),
+           static_cast<unsigned long>(g_lightHoldMs),
+           static_cast<unsigned>(g_relayPin),
+           static_cast<unsigned>(g_ledPin),
            static_cast<unsigned>(ip[0]),
            static_cast<unsigned>(ip[1]),
            static_cast<unsigned>(ip[2]),
@@ -1437,6 +1977,306 @@ void handleWifi() {
   g_apReconfigAtMs = now + 700;
 }
 
+bool parseUintValue(String value, uint32_t& out) {
+  value.trim();
+  if (value.length() == 0) {
+    return false;
+  }
+  uint32_t result = 0;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const char c = value[i];
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    const uint32_t digit = static_cast<uint32_t>(c - '0');
+    if (result > (0xFFFFFFFFUL - digit) / 10UL) {
+      return false;
+    }
+    result = result * 10UL + digit;
+  }
+  out = result;
+  return true;
+}
+
+bool parseBoolValue(String value, bool& out) {
+  value.trim();
+  value.toLowerCase();
+  if (value == "1" || value == "true" || value == "on" || value == "yes") {
+    out = true;
+    return true;
+  }
+  if (value == "0" || value == "false" || value == "off" || value == "no") {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
+bool parseFloatValue(String value, float& out) {
+  value.trim();
+  if (value.length() == 0) {
+    return false;
+  }
+  char* end = nullptr;
+  const float parsed = strtof(value.c_str(), &end);
+  if (end == value.c_str() || *end != '\0') {
+    return false;
+  }
+  out = parsed;
+  return true;
+}
+
+bool parseIpValue(String value, uint8_t out[4]) {
+  value.trim();
+  uint16_t parts[4] = {0, 0, 0, 0};
+  int part = 0;
+  bool hasDigit = false;
+  for (size_t i = 0; i < value.length(); ++i) {
+    const char c = value[i];
+    if (c >= '0' && c <= '9') {
+      hasDigit = true;
+      parts[part] = static_cast<uint16_t>(parts[part] * 10 + (c - '0'));
+      if (parts[part] > 255) {
+        return false;
+      }
+    } else if (c == '.') {
+      if (!hasDigit || part >= 3) {
+        return false;
+      }
+      ++part;
+      hasDigit = false;
+    } else {
+      return false;
+    }
+  }
+  if (!hasDigit || part != 3) {
+    return false;
+  }
+  for (int i = 0; i < 4; ++i) {
+    out[i] = static_cast<uint8_t>(parts[i]);
+  }
+  return true;
+}
+
+void sendSettingsJson(int code, bool ok, const EngineeringConfig* cfg,
+                      const char* error, bool reboot) {
+  static char json[896];
+  if (ok && cfg) {
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,"
+             "\"sensor_pin\":%u,\"sensor_active_high\":%s,"
+             "\"relay_pin\":%u,\"relay_active_high\":%s,"
+             "\"led_pin\":%u,\"led_active_low\":%s,"
+             "\"light_hold_ms\":%lu,\"sample_interval_ms\":%lu,"
+             "\"serial_heartbeat_ms\":%lu,\"serial_baud\":%lu,"
+             "\"ap_channel\":%u,\"ap_max_clients\":%u,"
+             "\"ap_tx_power_dbm\":%.2f,\"ap_status_interval_ms\":%lu,"
+             "\"ap_ip\":\"%u.%u.%u.%u\",\"reboot_required\":%s}",
+             static_cast<unsigned>(cfg->sensorPin),
+             cfg->sensorActiveHigh ? "true" : "false",
+             static_cast<unsigned>(cfg->relayPin),
+             cfg->relayActiveHigh ? "true" : "false",
+             static_cast<unsigned>(cfg->ledPin),
+             cfg->ledActiveLow ? "true" : "false",
+             static_cast<unsigned long>(cfg->lightHoldMs),
+             static_cast<unsigned long>(cfg->sampleIntervalMs),
+             static_cast<unsigned long>(cfg->serialHeartbeatMs),
+             static_cast<unsigned long>(cfg->serialBaud),
+             static_cast<unsigned>(cfg->apChannel),
+             static_cast<unsigned>(cfg->apMaxClients),
+             static_cast<double>(cfg->apTxPowerDbm),
+             static_cast<unsigned long>(cfg->apStatusIntervalMs),
+             static_cast<unsigned>(cfg->apIp[0]),
+             static_cast<unsigned>(cfg->apIp[1]),
+             static_cast<unsigned>(cfg->apIp[2]),
+             static_cast<unsigned>(cfg->apIp[3]),
+             reboot ? "true" : "false");
+  } else {
+    char eError[384];
+    jsonEscape(eError, sizeof(eError), error ? error : "Ошибка");
+    snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", eError);
+  }
+
+  g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  g_server.send(code, "application/json; charset=utf-8", json);
+}
+
+// GET  /api/settings          -> current engineering settings as JSON
+// POST /api/settings          -> validate, save to EEPROM, reply and reboot so
+//                                the new settings take effect
+// POST /api/settings?reset=1  -> restore defaults in EEPROM and reboot
+// (GET /api/settings?reset=1 also restores defaults and reboots)
+void handleSettings() {
+  const uint32_t now = millis();
+
+  if (g_server.hasArg("reset") && parseOnOff(g_server.arg("reset"))) {
+    EngineeringConfig def;
+    setEngineeringDefaults(def);
+    if (!saveEngineeringConfig(def)) {
+      sendSettingsJson(500, false, nullptr,
+                       "Не удалось сохранить настройки в EEPROM", false);
+      return;
+    }
+    logLine(now, "CONFIG: engineering settings reset to defaults via web");
+    sendSettingsJson(200, true, &def, nullptr, true);
+    scheduleRestart(now);
+    return;
+  }
+
+  if (g_server.method() != HTTP_POST) {
+    const EngineeringConfig cur = captureEngineeringConfig();
+    sendSettingsJson(200, true, &cur, nullptr, false);
+    return;
+  }
+
+  EngineeringConfig cfg = captureEngineeringConfig();
+  bool anyField = false;
+  uint32_t u = 0;
+  bool b = false;
+  float f = 0.0f;
+
+  if (g_server.hasArg("sensor_pin")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("sensor_pin"), u) || u > 255) {
+      sendSettingsJson(400, false, nullptr, "Пин датчика: целое число 0..16", false);
+      return;
+    }
+    cfg.sensorPin = static_cast<uint8_t>(u);
+  }
+  if (g_server.hasArg("sensor_active_high")) {
+    anyField = true;
+    if (!parseBoolValue(g_server.arg("sensor_active_high"), b)) {
+      sendSettingsJson(400, false, nullptr, "sensor_active_high: 0 или 1", false);
+      return;
+    }
+    cfg.sensorActiveHigh = b ? 1 : 0;
+  }
+  if (g_server.hasArg("relay_pin")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("relay_pin"), u) || u > 255) {
+      sendSettingsJson(400, false, nullptr, "Пин реле: целое число 0..16", false);
+      return;
+    }
+    cfg.relayPin = static_cast<uint8_t>(u);
+  }
+  if (g_server.hasArg("relay_active_high")) {
+    anyField = true;
+    if (!parseBoolValue(g_server.arg("relay_active_high"), b)) {
+      sendSettingsJson(400, false, nullptr, "relay_active_high: 0 или 1", false);
+      return;
+    }
+    cfg.relayActiveHigh = b ? 1 : 0;
+  }
+  if (g_server.hasArg("led_pin")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("led_pin"), u) || u > 255) {
+      sendSettingsJson(400, false, nullptr, "Пин светодиода: целое число 0..16", false);
+      return;
+    }
+    cfg.ledPin = static_cast<uint8_t>(u);
+  }
+  if (g_server.hasArg("led_active_low")) {
+    anyField = true;
+    if (!parseBoolValue(g_server.arg("led_active_low"), b)) {
+      sendSettingsJson(400, false, nullptr, "led_active_low: 0 или 1", false);
+      return;
+    }
+    cfg.ledActiveLow = b ? 1 : 0;
+  }
+  if (g_server.hasArg("light_hold_ms")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("light_hold_ms"), u)) {
+      sendSettingsJson(400, false, nullptr, "light_hold_ms: целое число", false);
+      return;
+    }
+    cfg.lightHoldMs = u;
+  }
+  if (g_server.hasArg("sample_interval_ms")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("sample_interval_ms"), u)) {
+      sendSettingsJson(400, false, nullptr, "sample_interval_ms: целое число", false);
+      return;
+    }
+    cfg.sampleIntervalMs = u;
+  }
+  if (g_server.hasArg("serial_heartbeat_ms")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("serial_heartbeat_ms"), u)) {
+      sendSettingsJson(400, false, nullptr, "serial_heartbeat_ms: целое число", false);
+      return;
+    }
+    cfg.serialHeartbeatMs = u;
+  }
+  if (g_server.hasArg("serial_baud")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("serial_baud"), u)) {
+      sendSettingsJson(400, false, nullptr, "serial_baud: целое число", false);
+      return;
+    }
+    cfg.serialBaud = u;
+  }
+  if (g_server.hasArg("ap_channel")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("ap_channel"), u) || u > 255) {
+      sendSettingsJson(400, false, nullptr, "ap_channel: целое число 1..13", false);
+      return;
+    }
+    cfg.apChannel = static_cast<uint8_t>(u);
+  }
+  if (g_server.hasArg("ap_max_clients")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("ap_max_clients"), u) || u > 255) {
+      sendSettingsJson(400, false, nullptr, "ap_max_clients: целое число 1..4", false);
+      return;
+    }
+    cfg.apMaxClients = static_cast<uint8_t>(u);
+  }
+  if (g_server.hasArg("ap_tx_power_dbm")) {
+    anyField = true;
+    if (!parseFloatValue(g_server.arg("ap_tx_power_dbm"), f)) {
+      sendSettingsJson(400, false, nullptr, "ap_tx_power_dbm: число 0..20.5", false);
+      return;
+    }
+    cfg.apTxPowerDbm = f;
+  }
+  if (g_server.hasArg("ap_status_interval_ms")) {
+    anyField = true;
+    if (!parseUintValue(g_server.arg("ap_status_interval_ms"), u)) {
+      sendSettingsJson(400, false, nullptr, "ap_status_interval_ms: целое число", false);
+      return;
+    }
+    cfg.apStatusIntervalMs = u;
+  }
+  if (g_server.hasArg("ap_ip")) {
+    anyField = true;
+    if (!parseIpValue(g_server.arg("ap_ip"), cfg.apIp)) {
+      sendSettingsJson(400, false, nullptr, "ap_ip: IPv4 вида 192.168.4.1", false);
+      return;
+    }
+  }
+
+  if (!anyField) {
+    sendSettingsJson(400, false, nullptr, "Нет параметров для сохранения", false);
+    return;
+  }
+
+  const char* error = validateEngineeringConfig(cfg);
+  if (error != nullptr) {
+    sendSettingsJson(400, false, nullptr, error, false);
+    return;
+  }
+
+  if (!saveEngineeringConfig(cfg)) {
+    sendSettingsJson(500, false, nullptr,
+                     "Не удалось сохранить настройки в EEPROM", false);
+    return;
+  }
+
+  logLine(now, "CONFIG: engineering settings saved via web; rebooting");
+  sendSettingsJson(200, true, &cfg, nullptr, true);
+  scheduleRestart(now);
+}
+
 void handleFavicon() {
   g_server.send(204, "text/plain", "");
 }
@@ -1451,6 +2291,8 @@ void setupWebServer() {
   g_server.on("/api/state", HTTP_GET, handleState);
   g_server.on("/api/wifi", HTTP_GET, handleWifi);
   g_server.on("/api/wifi", HTTP_POST, handleWifi);
+  g_server.on("/api/settings", HTTP_GET, handleSettings);
+  g_server.on("/api/settings", HTTP_POST, handleSettings);
   g_server.on("/favicon.ico", HTTP_GET, handleFavicon);
   g_server.onNotFound(handleNotFound);
   g_server.begin();
@@ -1463,31 +2305,39 @@ void setupWebServer() {
 // -----------------------------------------------------------------------------
 
 void setup() {
-  Serial.begin(kSerialBaud);
-
   EEPROM.begin(256);
   const bool wifiFromEeprom = loadWifiConfig();
+  const bool engFromEeprom = loadEngineeringConfig();
+
+  Serial.begin(g_serialBaud);
 
   // Outputs first: set the safe "off" level immediately.
-  pinMode(kRelayPin, OUTPUT);
-  digitalWrite(kRelayPin, levelFor(false, kRelayActiveHigh));
-  pinMode(kLedPin, OUTPUT);
-  digitalWrite(kLedPin, levelFor(false, !kLedActiveLow));
+  pinMode(g_relayPin, OUTPUT);
+  digitalWrite(g_relayPin, levelFor(false, g_relayActiveHigh));
+  pinMode(g_ledPin, OUTPUT);
+  digitalWrite(g_ledPin, levelFor(false, !g_ledActiveLow));
 
   // D0/GPIO16 has an internal pull-down (INPUT_PULLDOWN_16) but no internal
   // pull-up; regular GPIOs (D1..D8) have an internal pull-up but no pull-down.
-  if (kSensorActiveLevel == HIGH) {
-    pinMode(kSensorPin, kSensorPin == 16 ? INPUT_PULLDOWN_16 : INPUT);
+  if (sensorActiveLevel() == HIGH) {
+    pinMode(g_sensorPin, g_sensorPin == 16 ? INPUT_PULLDOWN_16 : INPUT);
   } else {
-    pinMode(kSensorPin, kSensorPin == 16 ? INPUT : INPUT_PULLUP);
+    pinMode(g_sensorPin, g_sensorPin == 16 ? INPUT : INPUT_PULLUP);
   }
 
   logLine(millis(), "");
   logLine(millis(), "RCWL-0515 presence sensor on ESP8266 (Wemos D1 mini / NodeMCU)");
-  logLine(millis(), "Serial: UART0 via USB-UART bridge, 115200 baud");
+  char serialLine[96];
+  snprintf(serialLine, sizeof(serialLine),
+           "Serial: UART0 via USB-UART bridge, %lu baud",
+           static_cast<unsigned long>(g_serialBaud));
+  logLine(millis(), serialLine);
   logLine(millis(), wifiFromEeprom
                        ? "CONFIG: Wi-Fi settings loaded from EEPROM"
                        : "CONFIG: Wi-Fi settings set to defaults");
+  logLine(millis(), engFromEeprom
+                       ? "CONFIG: engineering settings loaded from EEPROM"
+                       : "CONFIG: engineering settings set to defaults");
 
   uint32_t bootCount = 1;
   RtcBootData bootData;
@@ -1508,8 +2358,8 @@ void setup() {
 
   snprintf(line, sizeof(line),
            "OUTPUTS: relay=GPIO%u (active %s), LED=GPIO%u (active %s)",
-           static_cast<unsigned>(kRelayPin), kRelayActiveHigh ? "HIGH" : "LOW",
-           static_cast<unsigned>(kLedPin), kLedActiveLow ? "LOW" : "HIGH");
+           static_cast<unsigned>(g_relayPin), g_relayActiveHigh ? "HIGH" : "LOW",
+           static_cast<unsigned>(g_ledPin), g_ledActiveLow ? "LOW" : "HIGH");
   logLine(millis(), line);
 
   initializeSensor(millis());
@@ -1522,9 +2372,9 @@ void setup() {
   WiFi.mode(WIFI_AP);
   logLine(millis(), "Wi-Fi mode set to AP");
 
-  WiFi.setOutputPower(kApTxPowerDbm);
+  WiFi.setOutputPower(g_apTxPowerDbm);
   // ESP8266 Arduino core has no getOutputPower(), so log the requested value.
-  g_txPowerDbm = kApTxPowerDbm;
+  g_txPowerDbm = g_apTxPowerDbm;
   logTxPower(millis());
 
   configureAccessPoint(millis());
@@ -1539,16 +2389,16 @@ void loop() {
 
   const uint32_t now = millis();
 
-  if (now - g_sensor.lastSampleMs >= kSampleIntervalMs) {
+  if (now - g_sensor.lastSampleMs >= g_sampleIntervalMs) {
     sampleSensor(now);
   }
 
-  if (now - g_lastHeartbeatMs >= kSerialHeartbeatMs) {
+  if (now - g_lastHeartbeatMs >= g_serialHeartbeatMs) {
     g_lastHeartbeatMs = now;
     logStatus(now);
   }
 
-  if (now - g_lastApStatusMs >= kApStatusIntervalMs) {
+  if (now - g_lastApStatusMs >= g_apStatusIntervalMs) {
     g_lastApStatusMs = now;
     const IPAddress ip = WiFi.softAPIP();
     const int tenths = static_cast<int>(g_txPowerDbm * 10.0f + (g_txPowerDbm >= 0 ? 0.5f : -0.5f));
@@ -1569,8 +2419,8 @@ void loop() {
     logLine(now, "Wi-Fi AP restarting with new SSID/password");
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_AP);
-    WiFi.setOutputPower(kApTxPowerDbm);
-    g_txPowerDbm = kApTxPowerDbm;
+    WiFi.setOutputPower(g_apTxPowerDbm);
+    g_txPowerDbm = g_apTxPowerDbm;
     configureAccessPoint(now);
   }
 

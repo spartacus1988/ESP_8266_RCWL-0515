@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
 #include <user_interface.h>
@@ -39,9 +40,12 @@ constexpr uint32_t kSampleIntervalMs = 200;
 constexpr uint32_t kSerialHeartbeatMs = 1000;
 constexpr uint32_t kSerialBaud = 115200;
 
-// WPA2 requires a password of at least 8 characters.
-constexpr char kApSsid[] = "RCWL-0515-ESP8266";
-constexpr char kApPassword[] = "presence123";
+// Default AP credentials. They are used on first boot; after that the SSID and
+// password can be changed from the web page (or POST /api/wifi) and are stored
+// in EEPROM, so they survive reboots and power cycles.
+// WPA2 requires a password of 8..63 characters.
+constexpr char kDefaultApSsid[] = "RCWL-0515-ESP8266";
+constexpr char kDefaultApPassword[] = "presence123";
 constexpr uint8_t kApChannel = 1;
 constexpr uint8_t kApMaxClients = 4;
 
@@ -87,12 +91,27 @@ float g_txPowerDbm = kApTxPowerDbm;
 bool g_restartPending = false;
 uint32_t g_restartAtMs = 0;
 
+// Active AP credentials (defaults or values loaded from EEPROM / saved via web).
+char g_apSsid[33] = "";
+char g_apPassword[64] = "";
+
+bool g_apReconfigPending = false;
+uint32_t g_apReconfigAtMs = 0;
+
 // Boot counter kept in RTC user memory (survives software/WDT resets,
 // unlike a plain variable; cleared on power loss).
 constexpr uint32_t kRtcMagic = 0x0515E826UL;
 struct RtcBootData {
   uint32_t magic;
   uint32_t bootCount;
+};
+
+// Wi-Fi settings persisted in EEPROM.
+constexpr uint32_t kWifiConfigMagic = 0x57494649UL;  // "WIFI"
+struct WifiConfig {
+  uint32_t magic;
+  char ssid[33];
+  char password[64];
 };
 
 // -----------------------------------------------------------------------------
@@ -275,19 +294,76 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     flex: 1 1 150px;
     display: block;
     padding: 14px 12px;
+    border: 0;
     border-radius: 14px;
     text-align: center;
     text-decoration: none;
+    font-family: inherit;
     font-size: 15px;
     font-weight: 800;
     letter-spacing: 0.01em;
     color: #08111f;
     background: #38d07a;
+    cursor: pointer;
     transition: filter 0.15s ease, transform 0.15s ease;
   }
   .btn:hover { filter: brightness(1.08); }
   .btn:active { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.55; cursor: default; filter: none; transform: none; }
+  .btn.off { background: #ff5c5c; color: #1a0808; }
   .btn.warn { background: #3a3f4b; color: #eaeef5; }
+  .mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    margin: 0 0 10px;
+    padding: 12px 16px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.035);
+  }
+  .mode-title {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .mode-toggle {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--muted);
+  }
+  .mode-toggle > span { transition: color 0.2s ease; }
+  .mode-toggle > span.active { color: var(--text); }
+  .switch { position: relative; display: inline-block; width: 52px; height: 28px; flex: 0 0 auto; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    cursor: pointer;
+    border-radius: 28px;
+    background: #3a3f4b;
+    transition: background 0.2s ease;
+  }
+  .slider:before {
+    content: "";
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    left: 3px;
+    top: 3px;
+    border-radius: 50%;
+    background: #edf3ff;
+    transition: transform 0.2s ease;
+  }
+  .switch input:checked + .slider { background: #4aa3ff; }
+  .switch input:checked + .slider:before { transform: translateX(24px); }
+  .switch input:disabled + .slider { opacity: 0.55; cursor: default; }
   .mode-line {
     margin: 0 0 16px;
     color: var(--muted);
@@ -295,6 +371,72 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     line-height: 1.45;
   }
   .mode-line b { color: var(--text); }
+  .wifi-panel {
+    margin-top: 16px;
+    padding: 18px 20px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 20px;
+    background: rgba(255, 255, 255, 0.035);
+  }
+  .wifi-title {
+    margin-bottom: 12px;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .field { display: block; margin-bottom: 12px; }
+  .field > span {
+    display: block;
+    margin-bottom: 6px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .field input {
+    width: 100%;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: #0b1324;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 16px;
+    outline: none;
+  }
+  .field input:focus { border-color: #4aa3ff; }
+  .pass-wrap { position: relative; }
+  .pass-wrap input { padding-right: 52px; }
+  .eye-btn {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .eye-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+  .eye-btn svg { width: 22px; height: 22px; fill: currentColor; }
+  .eye-btn .slash { display: block; }
+  .eye-btn.revealed .slash { display: none; }
+  .wifi-msg {
+    min-height: 20px;
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .wifi-msg.ok { color: var(--ok); }
+  .wifi-msg.err { color: var(--error); }
   .grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -370,6 +512,21 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       <div id="lamp-remaining" class="lamp-timer">До выключения: —</div>
     </div>
   </div>
+  <div class="actions">
+    <button id="btn-on" class="btn" type="button">ВКЛЮЧИТЬ</button>
+    <button id="btn-off" class="btn off" type="button">ВЫКЛЮЧИТЬ</button>
+  </div>
+  <div class="mode-row">
+    <span class="mode-title">Режим</span>
+    <div class="mode-toggle">
+      <span id="mode-manual-label">РУЧНОЙ</span>
+      <label class="switch" title="Переключить ручной/автоматический режим">
+        <input id="mode-toggle" type="checkbox" aria-label="Автоматический режим по датчику">
+        <span class="slider"></span>
+      </label>
+      <span id="mode-auto-label">АВТО</span>
+    </div>
+  </div>
   <div id="mode-line" class="mode-line">Режим: —</div>
   <div class="grid">
     <div class="metric">
@@ -397,6 +554,27 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
       <div class="value">каждые 200 мс</div>
     </div>
   </div>
+  <div class="wifi-panel">
+    <div class="wifi-title">Точка доступа Wi-Fi</div>
+    <label class="field">
+      <span>Название сети (SSID)</span>
+      <input id="ssid-input" type="text" maxlength="32" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field">
+      <span>Пароль (8–63 символа)</span>
+      <div class="pass-wrap">
+        <input id="pass-input" type="password" maxlength="63" autocomplete="new-password" spellcheck="false">
+        <button id="eye-btn" class="eye-btn" type="button" aria-label="Показать пароль" title="Показать пароль">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 5C6.5 5 2.7 9.1 1.5 12c1.2 2.9 5 7 10.5 7s9.3-4.1 10.5-7C21.3 9.1 17.5 5 12 5zm0 11.5A4.5 4.5 0 1 1 12 7.5a4.5 4.5 0 0 1 0 9zm0-7A2.5 2.5 0 1 0 12 14a2.5 2.5 0 0 0 0-5z"/>
+            <path class="slash" d="M3 3l18 18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </label>
+    <button id="wifi-save" class="btn" type="button" style="width:100%">СОХРАНИТЬ И ПЕРЕЗАПУСТИТЬ WI-FI</button>
+    <div id="wifi-msg" class="wifi-msg"></div>
+  </div>
   <div class="footer">
     <span id="conn-dot" class="conn-dot"></span>
     <span id="conn-text">Подключение к http://192.168.4.1…</span>
@@ -421,12 +599,24 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     lightLeft: document.getElementById('light-left'),
     uptime: document.getElementById('uptime'),
     modeLine: document.getElementById('mode-line'),
+    modeToggle: document.getElementById('mode-toggle'),
+    modeManualLabel: document.getElementById('mode-manual-label'),
+    modeAutoLabel: document.getElementById('mode-auto-label'),
+    btnOn: document.getElementById('btn-on'),
+    btnOff: document.getElementById('btn-off'),
+    ssidInput: document.getElementById('ssid-input'),
+    passInput: document.getElementById('pass-input'),
+    eyeBtn: document.getElementById('eye-btn'),
+    wifiSave: document.getElementById('wifi-save'),
+    wifiMsg: document.getElementById('wifi-msg'),
     connDot: document.getElementById('conn-dot'),
     connText: document.getElementById('conn-text')
   };
 
   let inFlight = false;
   let failures = 0;
+  let modeBusy = false;
+  let controlBusy = false;
 
   function formatSeconds(totalSeconds) {
     const safe = Math.max(0, totalSeconds);
@@ -467,6 +657,9 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     ui.lightLeft.textContent = '—';
     ui.uptime.textContent = '—';
     ui.modeLine.textContent = 'Режим: —';
+    ui.modeManualLabel.classList.remove('active');
+    ui.modeAutoLabel.classList.remove('active');
+    ui.modeToggle.disabled = true;
     ui.connDot.classList.remove('online');
     ui.connDot.classList.add('offline');
     ui.connText.textContent = 'Нет соединения с платой';
@@ -486,8 +679,8 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     ui.status.textContent = active ? 'ДВИЖЕНИЕ ОБНАРУЖЕНО' : 'ДВИЖЕНИЯ НЕТ';
     if (manual) {
       ui.hint.textContent = lightOn
-        ? 'Ручной режим (задан через API): свет включён, автоуправление по датчику отключено.'
-        : 'Ручной режим (задан через API): свет выключен, автоуправление по датчику отключено.';
+        ? 'Ручной режим: свет включён. Автоуправление по датчику отключено.'
+        : 'Ручной режим: свет выключен. Автоуправление по датчику отключено.';
     } else {
       ui.hint.textContent = active
         ? 'Датчик фиксирует движение в зоне обнаружения.'
@@ -495,8 +688,12 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
           ? 'Движения нет. Свет продолжает гореть, таймер бездействия идёт.'
           : 'Датчик не обнаруживает движение.');
     }
+    ui.modeToggle.disabled = false;
+    if (!modeBusy) ui.modeToggle.checked = !manual;
+    ui.modeManualLabel.classList.toggle('active', manual);
+    ui.modeAutoLabel.classList.toggle('active', !manual);
     ui.modeLine.innerHTML = manual
-      ? 'Режим: <b>РУЧНОЙ</b> — свет задан через API, датчик только отображается'
+      ? 'Режим: <b>РУЧНОЙ</b> — свет задаётся кнопками, датчик только отображается'
       : 'Режим: <b>АВТО</b> — светом управляет датчик движения, удержание 5 минут';
 
     ui.lampStatus.textContent = lightOn ? 'СВЕТ ВКЛЮЧЁН' : 'СВЕТ ВЫКЛЮЧЕН';
@@ -540,6 +737,102 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     }
   }
 
+  async function control(query) {
+    if (controlBusy) return;
+    controlBusy = true;
+    ui.btnOn.disabled = true;
+    ui.btnOff.disabled = true;
+    try {
+      const response = await fetch('/api?' + query, { cache: 'no-store' });
+      if (response.ok) {
+        const state = await response.json();
+        failures = 0;
+        render(state);
+      }
+    } catch (error) {
+    } finally {
+      controlBusy = false;
+      ui.btnOn.disabled = false;
+      ui.btnOff.disabled = false;
+    }
+  }
+
+  ui.btnOn.addEventListener('click', () => control('relay=on'));
+  ui.btnOff.addEventListener('click', () => control('relay=off'));
+
+  ui.modeToggle.addEventListener('change', async () => {
+    if (modeBusy) return;
+    modeBusy = true;
+    ui.modeToggle.disabled = true;
+    const wantAuto = ui.modeToggle.checked;
+    let state = null;
+    try {
+      const response = await fetch('/api?mode=' + (wantAuto ? 'auto' : 'manual'), {
+        cache: 'no-store'
+      });
+      if (response.ok) state = await response.json();
+    } catch (error) {
+    } finally {
+      modeBusy = false;
+      ui.modeToggle.disabled = false;
+    }
+    if (state) {
+      failures = 0;
+      render(state);
+    } else {
+      poll();
+    }
+  });
+
+  async function loadWifi() {
+    try {
+      const response = await fetch('/api/wifi', { cache: 'no-store' });
+      if (!response.ok) return;
+      const wifi = await response.json();
+      if (!wifi.ok) return;
+      if (document.activeElement !== ui.ssidInput) ui.ssidInput.value = wifi.ssid || '';
+      if (document.activeElement !== ui.passInput) ui.passInput.value = wifi.password || '';
+    } catch (error) {
+    }
+  }
+
+  ui.eyeBtn.addEventListener('click', () => {
+    const reveal = ui.passInput.type === 'password';
+    ui.passInput.type = reveal ? 'text' : 'password';
+    ui.eyeBtn.classList.toggle('revealed', reveal);
+    const label = reveal ? 'Скрыть пароль' : 'Показать пароль';
+    ui.eyeBtn.setAttribute('aria-label', label);
+    ui.eyeBtn.title = label;
+  });
+
+  ui.wifiSave.addEventListener('click', async () => {
+    const ssid = ui.ssidInput.value;
+    const password = ui.passInput.value;
+    ui.wifiMsg.className = 'wifi-msg';
+    ui.wifiMsg.textContent = '';
+    ui.wifiSave.disabled = true;
+    const oldLabel = ui.wifiSave.textContent;
+    ui.wifiSave.textContent = 'СОХРАНЕНИЕ…';
+    try {
+      const response = await fetch('/api/wifi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ ssid: ssid, password: password })
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || ('HTTP ' + response.status));
+      ui.wifiMsg.className = 'wifi-msg ok';
+      ui.wifiMsg.textContent = 'Сохранено. Точка доступа перезапускается — подключитесь к сети «' + data.ssid + '» с новым паролем.';
+    } catch (error) {
+      ui.wifiMsg.className = 'wifi-msg err';
+      ui.wifiMsg.textContent = 'Ошибка: ' + (error.message || error);
+    } finally {
+      ui.wifiSave.disabled = false;
+      ui.wifiSave.textContent = oldLabel;
+    }
+  });
+
+  loadWifi();
   poll();
   setInterval(poll, 200);
 })();
@@ -805,6 +1098,135 @@ void initializeLight(uint32_t nowMs) {
 }
 
 // -----------------------------------------------------------------------------
+// Wi-Fi AP configuration (EEPROM-backed)
+// -----------------------------------------------------------------------------
+
+bool isValidSsid(const String& ssid) {
+  if (ssid.length() == 0 || ssid.length() > 32) {
+    return false;
+  }
+  for (size_t i = 0; i < ssid.length(); ++i) {
+    const uint8_t c = static_cast<uint8_t>(ssid[i]);
+    if (c < 0x20 || c == 0x7F) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool isValidPassword(const String& password) {
+  if (password.length() < 8 || password.length() > 63) {
+    return false;
+  }
+  for (size_t i = 0; i < password.length(); ++i) {
+    const uint8_t c = static_cast<uint8_t>(password[i]);
+    if (c < 0x20 || c > 0x7E) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void setWifiCredentials(const char* ssid, const char* password) {
+  strncpy(g_apSsid, ssid, sizeof(g_apSsid) - 1);
+  g_apSsid[sizeof(g_apSsid) - 1] = '\0';
+  strncpy(g_apPassword, password, sizeof(g_apPassword) - 1);
+  g_apPassword[sizeof(g_apPassword) - 1] = '\0';
+}
+
+bool loadWifiConfig() {
+  WifiConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  EEPROM.get(0, cfg);
+
+  const bool ssidOk = cfg.ssid[sizeof(cfg.ssid) - 1] == '\0' &&
+                      isValidSsid(String(cfg.ssid));
+  const bool passwordOk = cfg.password[sizeof(cfg.password) - 1] == '\0' &&
+                          isValidPassword(String(cfg.password));
+  if (cfg.magic == kWifiConfigMagic && ssidOk && passwordOk) {
+    setWifiCredentials(cfg.ssid, cfg.password);
+    return true;
+  }
+
+  setWifiCredentials(kDefaultApSsid, kDefaultApPassword);
+  return false;
+}
+
+bool saveWifiConfig(const String& ssid, const String& password) {
+  WifiConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = kWifiConfigMagic;
+  strncpy(cfg.ssid, ssid.c_str(), sizeof(cfg.ssid) - 1);
+  strncpy(cfg.password, password.c_str(), sizeof(cfg.password) - 1);
+  EEPROM.put(0, cfg);
+  return EEPROM.commit();
+}
+
+void configureAccessPoint(uint32_t nowMs) {
+  const IPAddress apIp(kApIp0, kApIp1, kApIp2, kApIp3);
+  const IPAddress subnet(255, 255, 255, 0);
+  if (!WiFi.softAPConfig(apIp, apIp, subnet)) {
+    logLine(nowMs, "WARNING: failed to configure AP IP address");
+  }
+
+  char line[224];
+  if (!WiFi.softAP(g_apSsid, g_apPassword, kApChannel, 0, kApMaxClients)) {
+    logLine(nowMs, "ERROR: failed to start Wi-Fi access point");
+    return;
+  }
+
+  const IPAddress ip = WiFi.softAPIP();
+  snprintf(line, sizeof(line),
+           "Wi-Fi AP started: SSID=\"%s\", password=\"%s\", channel=%u",
+           g_apSsid, g_apPassword, static_cast<unsigned>(kApChannel));
+  logLine(nowMs, line);
+
+  snprintf(line, sizeof(line), "Open in browser: http://%u.%u.%u.%u/ (AP MAC %s)",
+           static_cast<unsigned>(ip[0]),
+           static_cast<unsigned>(ip[1]),
+           static_cast<unsigned>(ip[2]),
+           static_cast<unsigned>(ip[3]),
+           WiFi.softAPmacAddress().c_str());
+  logLine(nowMs, line);
+}
+
+// Escapes a string for inclusion inside JSON quotes.
+void jsonEscape(char* dst, size_t dstSize, const char* src) {
+  if (dstSize == 0) {
+    return;
+  }
+  size_t out = 0;
+  dst[0] = '\0';
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(src); *p; ++p) {
+    char temp[8];
+    const char* piece = temp;
+    if (*p == '"') {
+      piece = "\\\"";
+    } else if (*p == '\\') {
+      piece = "\\\\";
+    } else if (*p == '\n') {
+      piece = "\\n";
+    } else if (*p == '\r') {
+      piece = "\\r";
+    } else if (*p == '\t') {
+      piece = "\\t";
+    } else if (*p < 0x20) {
+      snprintf(temp, sizeof(temp), "\\u%04x", static_cast<unsigned>(*p));
+    } else {
+      temp[0] = static_cast<char>(*p);
+      temp[1] = '\0';
+    }
+    const size_t len = strlen(piece);
+    if (out + len >= dstSize) {
+      break;
+    }
+    memcpy(dst + out, piece, len);
+    out += len;
+    dst[out] = '\0';
+  }
+}
+
+// -----------------------------------------------------------------------------
 // HTTP helpers
 // -----------------------------------------------------------------------------
 
@@ -935,6 +1357,86 @@ void handleState() {
   g_server.send(200, "application/json; charset=utf-8", json);
 }
 
+void sendWifiJson(int code, bool ok, const char* ssid, const char* password,
+                  const char* error, bool restarting) {
+  static char json[768];
+  char eSsid[192];
+  char ePass[192];
+  char eError[192];
+  jsonEscape(eSsid, sizeof(eSsid), ssid ? ssid : "");
+  jsonEscape(ePass, sizeof(ePass), password ? password : "");
+  jsonEscape(eError, sizeof(eError), error ? error : "");
+
+  if (ok) {
+    const IPAddress ip = WiFi.softAPIP();
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"ssid\":\"%s\",\"password\":\"%s\","
+             "\"ip\":\"%u.%u.%u.%u\",\"restarting\":%s}",
+             eSsid, ePass,
+             static_cast<unsigned>(ip[0]), static_cast<unsigned>(ip[1]),
+             static_cast<unsigned>(ip[2]), static_cast<unsigned>(ip[3]),
+             restarting ? "true" : "false");
+  } else {
+    snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", eError);
+  }
+
+  g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  g_server.send(code, "application/json; charset=utf-8", json);
+}
+
+// GET  /api/wifi            -> current SSID and password (for the web form)
+// POST /api/wifi (or GET with ?ssid=...&password=...) -> validate, save to
+// EEPROM and restart the AP with the new credentials ~700 ms later.
+void handleWifi() {
+  const uint32_t now = millis();
+  const bool hasSsid = g_server.hasArg("ssid");
+  const bool hasPassword = g_server.hasArg("password");
+  const bool isUpdate = hasSsid || hasPassword || g_server.method() == HTTP_POST;
+
+  if (!isUpdate) {
+    sendWifiJson(200, true, g_apSsid, g_apPassword, nullptr, false);
+    return;
+  }
+
+  if (!hasSsid || !hasPassword) {
+    sendWifiJson(400, false, nullptr, nullptr,
+                 "Нужны оба поля: ssid и password", false);
+    return;
+  }
+
+  const String ssid = g_server.arg("ssid");
+  const String password = g_server.arg("password");
+  if (!isValidSsid(ssid)) {
+    sendWifiJson(400, false, nullptr, nullptr,
+                 "Имя сети: от 1 до 32 байт, без управляющих символов", false);
+    return;
+  }
+  if (!isValidPassword(password)) {
+    sendWifiJson(400, false, nullptr, nullptr,
+                 "Пароль: от 8 до 63 печатных ASCII-символов", false);
+    return;
+  }
+
+  if (!saveWifiConfig(ssid, password)) {
+    sendWifiJson(500, false, nullptr, nullptr,
+                 "Не удалось сохранить настройки в EEPROM", false);
+    return;
+  }
+  setWifiCredentials(ssid.c_str(), password.c_str());
+
+  char line[160];
+  snprintf(line, sizeof(line),
+           "CONFIG: Wi-Fi credentials changed via web: SSID=\"%s\"", g_apSsid);
+  logLine(now, line);
+
+  sendWifiJson(200, true, g_apSsid, g_apPassword, nullptr, true);
+
+  // Give the HTTP response time to leave the board, then restart the AP with
+  // the new SSID/password (connected clients will disconnect).
+  g_apReconfigPending = true;
+  g_apReconfigAtMs = now + 700;
+}
+
 void handleFavicon() {
   g_server.send(204, "text/plain", "");
 }
@@ -947,6 +1449,8 @@ void setupWebServer() {
   g_server.on("/", HTTP_GET, handleRoot);
   g_server.on("/api", HTTP_GET, handleApi);
   g_server.on("/api/state", HTTP_GET, handleState);
+  g_server.on("/api/wifi", HTTP_GET, handleWifi);
+  g_server.on("/api/wifi", HTTP_POST, handleWifi);
   g_server.on("/favicon.ico", HTTP_GET, handleFavicon);
   g_server.onNotFound(handleNotFound);
   g_server.begin();
@@ -960,6 +1464,9 @@ void setupWebServer() {
 
 void setup() {
   Serial.begin(kSerialBaud);
+
+  EEPROM.begin(256);
+  const bool wifiFromEeprom = loadWifiConfig();
 
   // Outputs first: set the safe "off" level immediately.
   pinMode(kRelayPin, OUTPUT);
@@ -978,6 +1485,9 @@ void setup() {
   logLine(millis(), "");
   logLine(millis(), "RCWL-0515 presence sensor on ESP8266 (Wemos D1 mini / NodeMCU)");
   logLine(millis(), "Serial: UART0 via USB-UART bridge, 115200 baud");
+  logLine(millis(), wifiFromEeprom
+                       ? "CONFIG: Wi-Fi settings loaded from EEPROM"
+                       : "CONFIG: Wi-Fi settings set to defaults");
 
   uint32_t bootCount = 1;
   RtcBootData bootData;
@@ -1017,29 +1527,7 @@ void setup() {
   g_txPowerDbm = kApTxPowerDbm;
   logTxPower(millis());
 
-  const IPAddress apIp(kApIp0, kApIp1, kApIp2, kApIp3);
-  const IPAddress subnet(255, 255, 255, 0);
-  if (!WiFi.softAPConfig(apIp, apIp, subnet)) {
-    logLine(millis(), "WARNING: failed to configure AP IP address");
-  }
-
-  if (!WiFi.softAP(kApSsid, kApPassword, kApChannel, 0, kApMaxClients)) {
-    logLine(millis(), "ERROR: failed to start Wi-Fi access point");
-  } else {
-    const IPAddress ip = WiFi.softAPIP();
-    snprintf(line, sizeof(line),
-             "Wi-Fi AP started: SSID=\"%s\", password=\"%s\", channel=%u",
-             kApSsid, kApPassword, static_cast<unsigned>(kApChannel));
-    logLine(millis(), line);
-
-    snprintf(line, sizeof(line), "Open in browser: http://%u.%u.%u.%u/ (AP MAC %s)",
-             static_cast<unsigned>(ip[0]),
-             static_cast<unsigned>(ip[1]),
-             static_cast<unsigned>(ip[2]),
-             static_cast<unsigned>(ip[3]),
-             WiFi.softAPmacAddress().c_str());
-    logLine(millis(), line);
-  }
+  configureAccessPoint(millis());
 
   setupWebServer();
   g_lastApStatusMs = millis();
@@ -1074,6 +1562,16 @@ void loop() {
              static_cast<unsigned>(ip[3]),
              tenths / 10, (tenths < 0 ? -tenths : tenths) % 10);
     logLine(now, line);
+  }
+
+  if (g_apReconfigPending && static_cast<int32_t>(now - g_apReconfigAtMs) >= 0) {
+    g_apReconfigPending = false;
+    logLine(now, "Wi-Fi AP restarting with new SSID/password");
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_AP);
+    WiFi.setOutputPower(kApTxPowerDbm);
+    g_txPowerDbm = kApTxPowerDbm;
+    configureAccessPoint(now);
   }
 
   if (g_restartPending && static_cast<int32_t>(now - g_restartAtMs) >= 0) {
